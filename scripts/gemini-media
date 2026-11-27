@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# gemini-media — 薄封装官方 Gemini API CLI（gemini-api），补上 Antigravity CLI 没有的多媒体能力。
+#
+# 用法:
+#   gemini-media <命令> [gemini-api 的参数...]
+#   gemini-media --check                 # 环境自检：gemini-api、python3、凭据来源、实际调用一次免费的模型查询
+#
+# 命令:
+#   image       生图 / 改图（默认 gemini-nano-banana-2.1；--aspect-ratio、--image-size 512|1K|2K|4K、-i 参考图）
+#   tts         配音，单人或双人（--voice、--style、--multi-speaker "A=Kore,B=Puck"）
+#   music       作曲（默认 lyria-3.5）                         ※ 计费较高，需加 --allow-paid
+#   video       视频生成 / 编辑（默认 gemini-omni-1.2-flash）   ※ 计费较高，需加 --allow-paid
+#   analyze     就 PDF、图片、音视频、CSV/文本、YouTube 链接提问（-i 可重复）
+#   transcribe  音视频转写（--format md|text|json|srt）
+#   files       Files API：上传大文件（>约 14 MB）后用 files/<id> 引用
+#   models      模型目录（不带参数为离线目录；list --all 查账号实际可用模型）
+#   raw         其余参数原样交给 gemini-api（agent run、voices 等）
+#
+# 本封装额外做的事:
+#   - 总是加 --no-interactive，避免卡在交互表单；
+#   - 生成类命令默认加 -o json，stdout 打印 {path, mime_type, size_bytes, ...}，便于取回文件路径；
+#   - 每次调用在当前目录 .gemini-runs/log.jsonl 追加一行记录（命令、模型、耗时、产物、退出码；提示词截断到 200 字）；
+#   - music / video 必须显式加 --allow-paid（或设 GEMINI_MEDIA_ALLOW_PAID=1）才会真的发请求；带 --dry-run 时不受限；
+#   - analyze / transcribe / tts / image 默认加 --timeout 5m（GEMINI_MEDIA_TIMEOUT 可改）；
+#   - analyze 未指定 -m 且默认模型 503 过载时，自动用 gemini-3.5-flash-lite 重试一次（GEMINI_MEDIA_FALLBACK_MODEL 可改）；
+#   - 检测到环境变量 GEMINI_API_KEY 时提醒：它会覆盖钥匙串里的 key。
+#
+# 环境变量: GEMINI_API_BIN、GEMINI_MEDIA_ALLOW_PAID=1、GEMINI_MEDIA_NO_LOG=1、GEMINI_MEDIA_TIMEOUT、GEMINI_MEDIA_FALLBACK_MODEL
+# 退出码: 与 gemini-api 一致（0 成功 / 1 运行或 API 错误 / 2 用法错误 / 3 认证错误）；4 = 被付费保护拦下
+
+set -uo pipefail
+
+GAPI="${GEMINI_API_BIN:-$(command -v gemini-api || echo "$HOME/.local/bin/gemini-api")}"
+INSTALL_HINT="安装：curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash"
+
+check() {
+  local ok=1
+  if [[ -x "$GAPI" ]]; then echo "✓ gemini-api: $GAPI ($("$GAPI" version 2>/dev/null | head -1))"; else echo "✗ 找不到 gemini-api。$INSTALL_HINT"; ok=0; fi
+  if command -v python3 >/dev/null; then echo "✓ python3: $(python3 --version 2>&1)"; else echo "✗ 需要 python3"; ok=0; fi
+  [[ $ok == 1 ]] || return 1
+  local src
+  src="$("$GAPI" whoami -o json --no-interactive 2>/dev/null | python3 -c 'import json,sys
+d=json.load(sys.stdin)["credentials"]
+print(next((k + ":" + v.get("source", "") for k, v in d.items() if v.get("source") != "unset"), "none"))' 2>/dev/null || echo none)"
+  if [[ "$src" == none ]]; then
+    echo "✗ 没有配置凭据。去 Google AI Studio 建一个 API key，然后由用户本人在终端运行：gemini-api configure --api-key \"<key>\""
+    return 1
+  fi
+  echo "✓ 凭据来源: $src"
+  [[ -n "${GEMINI_API_KEY:-}" ]] && echo "! 环境变量 GEMINI_API_KEY 已设置，它会覆盖钥匙串里的 key（计费也记到那个 key 的项目上）"
+  if out="$("$GAPI" models get gemini-4-hydrogen -o json --no-interactive 2>&1)" && [[ "$out" == *'"name"'* ]]; then
+    echo "✓ key 有效（models get 调用成功，不计费）"
+  else
+    echo "✗ key 校验失败："; echo "$out" | tail -3; return 1
+  fi
+}
+
+usage() { sed -n '2,/^set -/p' "$0" | sed '$d'; }
+[[ $# -ge 1 ]] || { usage; exit 2; }
+case "$1" in
+  -h|--help) usage; exit 0 ;;
+  --check) check; exit $? ;;
+esac
+[[ -x "$GAPI" ]] || { echo "找不到 gemini-api。$INSTALL_HINT" >&2; exit 1; }
+
+cmd="$1"; shift
+case "$cmd" in
+  image|tts|music|video|analyze|transcribe|files|models) sub=("$cmd") ;;
+  raw) sub=() ;;
+  *) echo "未知命令: $cmd（可用：image tts music video analyze transcribe files models raw）" >&2; exit 2 ;;
+esac
+
+allow_paid="${GEMINI_MEDIA_ALLOW_PAID:-0}"; args=(); has_fmt=0; dry=0; async=0; rawresp=0; has_model=0; has_timeout=0
+for a in "$@"; do
+  case "$a" in
+    --allow-paid) allow_paid=1; continue ;;
+    -m|--model|--model=*) has_model=1 ;;
+    --timeout|--timeout=*) has_timeout=1 ;;
+    -o|--output-format|--output-format=*|-q|--jq|--jq=*) has_fmt=1 ;;
+    --dry-run) dry=1 ;;
+    --async) async=1 ;;
+    --raw-response) rawresp=1 ;;
+    --help|-h|--schema|--usage) has_fmt=1; dry=1 ;;
+  esac
+  args+=("$a")
+done
+
+if [[ "$cmd" == music || "$cmd" == video ]] && [[ $dry == 0 && "$allow_paid" != 1 ]]; then
+  echo "[gemini-media] $cmd 按量计费且单价较高，默认拦下。确认用户同意花费后加 --allow-paid 重跑（或先加 --dry-run 预览请求）。" >&2
+  exit 4
+fi
+
+media=0
+case "$cmd" in image|tts|music|video|transcribe) media=1 ;; esac
+if [[ $media == 1 && $has_fmt == 0 && $dry == 0 && $async == 0 && $rawresp == 0 ]]; then
+  args+=(-o json)
+fi
+
+# 单次 HTTP 请求默认 5 分钟超时（实测个别模型会一直不返回）；video 有自己的轮询超时，不加
+case "$cmd" in analyze|transcribe|tts|image) [[ $has_timeout == 0 ]] && args+=(--timeout "${GEMINI_MEDIA_TIMEOUT:-5m}") ;; esac
+
+[[ -n "${GEMINI_API_KEY:-}" && $dry == 0 ]] && echo "[gemini-media] 注意：正在使用环境变量 GEMINI_API_KEY（会覆盖钥匙串里的 key）" >&2
+
+start=$(date +%s)
+if [[ $media == 1 && $dry == 0 ]]; then
+  errf="$(mktemp)"
+  out="$("$GAPI" "${sub[@]+"${sub[@]}"}" "${args[@]+"${args[@]}"}" --no-interactive 2>"$errf")"; rc=$?
+  cat "$errf" >&2
+  [[ -n "$out" ]] && printf '%s\n' "$out"
+  if [[ $rc != 0 ]] && grep -q "limit: 0" "$errf" && grep -q -i "free tier" "$errf"; then
+    echo "[gemini-media] 这个模型在免费层没有额度（limit: 0）：需要用户在 AI Studio 给项目开通结算；生图也可以改走订阅通道 agy-dispatch。" >&2
+  fi
+  rm -f "$errf"
+elif [[ "$cmd" == analyze && $dry == 0 && $has_model == 0 ]]; then
+  # 默认模型过载（503 high demand）时，自动换备用模型重试一次
+  out=""; errf="$(mktemp)"
+  "$GAPI" analyze "${args[@]+"${args[@]}"}" --no-interactive 2>"$errf"; rc=$?
+  if [[ $rc != 0 ]] && grep -q -i -E "high demand|HTTP status: 503|service_unavailable" "$errf"; then
+    fb="${GEMINI_MEDIA_FALLBACK_MODEL:-gemini-3.5-flash-lite}"
+    echo "[gemini-media] 默认模型过载（503），改用 $fb 重试一次" >&2
+    args+=(-m "$fb")
+    "$GAPI" analyze "${args[@]}" --no-interactive; rc=$?
+  else
+    cat "$errf" >&2
+  fi
+  rm -f "$errf"
+else
+  out=""
+  "$GAPI" "${sub[@]+"${sub[@]}"}" "${args[@]+"${args[@]}"}" --no-interactive; rc=$?
+fi
+end=$(date +%s)
+
+if [[ $dry == 0 && "${GEMINI_MEDIA_NO_LOG:-0}" != 1 && "$cmd" != models ]]; then
+  mkdir -p .gemini-runs 2>/dev/null && python3 - "$cmd" "$rc" "$((end-start))" "$out" "${args[@]+"${args[@]}"}" >>.gemini-runs/log.jsonl 2>/dev/null <<'PY' || true
+import json, sys, time
+cmd, rc, wall, out, *args = sys.argv[1:]
+model, short, skip = None, [], False
+for i, a in enumerate(args):
+    if a in ("-m", "--model") and i + 1 < len(args):
+        model = args[i + 1]
+    short.append(a if len(a) <= 200 else a[:200] + "…")
+try:
+    result = json.loads(out) if out.strip().startswith(("{", "[")) else (out.strip() or None)
+except ValueError:
+    result = out.strip()[:500]
+print(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cmd": cmd, "model": model,
+                  "args": short, "exit": int(rc), "wall_seconds": int(wall), "result": result},
+                 ensure_ascii=False))
+PY
+fi
+exit $rc
